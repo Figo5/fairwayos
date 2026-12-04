@@ -19,6 +19,19 @@ class DeepSeekTransportTests(unittest.TestCase):
         return {'id': 'r1', 'model': 'deepseek-flash', 'usage': {'total_tokens': 2},
                 'choices': [{'finish_reason': 'stop', 'message': {'content': '{"ok":true}'}}]}
 
+    def test_wrong_shaped_auth_file_is_an_unavailable_connection(self):
+        shapes = ([], {'opencode-go': None}, {'opencode-go': []}, {'opencode-go': 'key'},
+                  'text', 3, None, {}, {'opencode-go': {'type': 'oauth', 'key': 'k'}})
+        for shape in shapes:
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as directory:
+                auth = Path(directory)/'auth.json'
+                auth.write_text(json.dumps(shape))
+                client = DeepSeekAPI(provider='opencode-go', auth_path=auth)
+                with mock.patch('urllib.request.urlopen') as urlopen:
+                    with self.assertRaisesRegex(RuntimeError, 'connection unavailable'):
+                        client.complete([{'type': 'text', 'text': 'x'}])
+                urlopen.assert_not_called()
+
     def test_only_deepseek_model_and_expected_connection_without_logging_auth(self):
         with tempfile.TemporaryDirectory() as directory:
             client = self.client(directory)

@@ -37,8 +37,11 @@ class DeepSeekAPI:
             endpoint = 'https://api.deepseek.com/chat/completions'
         else:
             auth = json.loads(self.auth_path.read_text())
-            selected = auth.get('opencode-go', {})
-            key = selected.get('key') if selected.get('type') == 'api' else None
+            # Valid JSON of the wrong shape must fail as "unavailable", not with an
+            # AttributeError that escapes the callers' provider-fallback handlers.
+            selected = auth.get('opencode-go') if isinstance(auth, dict) else None
+            key = (selected.get('key') if isinstance(selected, dict)
+                   and selected.get('type') == 'api' else None)
             endpoint = 'https://opencode.ai/zen/go/v1/chat/completions'
         if not isinstance(key, str) or not key:
             raise RuntimeError('DeepSeek administrator connection unavailable')
