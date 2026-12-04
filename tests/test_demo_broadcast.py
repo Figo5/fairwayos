@@ -19,6 +19,7 @@ No source footage, no research media, no model, no network.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -28,14 +29,15 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-REPO = Path(__file__).resolve().parents[1]
+REPO =Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from ghostcaddie.demo import broadcast_config as bc
 from ghostcaddie.demo.batch import load_manifest, run_batch
 from ghostcaddie.demo.broadcast import (PROTECTED_OUTPUT_PREFIXES, guard_output_dir,
-                                        verify_broadcast_render)
+                                        protected_root_for, verify_broadcast_render)
 from ghostcaddie.demo.broadcast_ui import viewport_to_native
 from ghostcaddie.demo.discovery import (CutCandidate, SceneScores, detect_cuts,
                                         merge_decisions)
@@ -451,11 +453,43 @@ class DiscoveryOnRealClipTests(TempDirTestCase):
 # ---------------------------------------------------------------- output guard
 
 class OutputGuardTests(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        # Point HOME at a temp dir so the real home-relative prefixes resolve here,
+        # independent of whether the preserved trees exist on this machine.
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_preserved_trees_are_refused(self):
         for protected in PROTECTED_OUTPUT_PREFIXES:
             with self.subTest(protected=protected):
                 with self.assertRaises(DemoConfigError):
                     guard_output_dir(protected + "/nope")
+                with self.assertRaises(DemoConfigError):
+                    guard_output_dir(os.path.expanduser(protected))
+                with self.assertRaises(DemoConfigError):
+                    guard_output_dir(os.path.expanduser(protected) + "/nested/deeper")
+
+    def test_a_symlink_into_a_preserved_tree_is_refused(self):
+        target = Path(os.path.expanduser(PROTECTED_OUTPUT_PREFIXES[0]))
+        target.mkdir(parents=True)
+        link = self.tmp / "innocent-looking"
+        link.symlink_to(target)
+        with self.assertRaises(DemoConfigError):
+            guard_output_dir(str(link / "render"))
+
+    def test_a_sibling_sharing_a_name_prefix_is_allowed(self):
+        sibling = Path(os.path.expanduser(PROTECTED_OUTPUT_PREFIXES[0]) + "-copy")
+        self.assertEqual(guard_output_dir(str(sibling)), sibling)
+        self.assertIsNone(protected_root_for(sibling))
+
+    def test_protected_root_for_reports_the_resolved_tree(self):
+        root = Path(os.path.realpath(os.path.expanduser(PROTECTED_OUTPUT_PREFIXES[1])))
+        self.assertEqual(protected_root_for(root / "clip_render_abc"), root)
+        self.assertIsNone(protected_root_for(self.tmp / "render"))
 
     def test_a_normal_directory_is_allowed(self):
         target = self.tmp / "render"
