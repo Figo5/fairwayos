@@ -3,7 +3,7 @@ import unittest
 from unittest import mock
 import cv2
 import numpy as np
-from ghostcaddie.video.shot_people import PersonIdentity,person_score,supported_club,publish_people
+from ghostcaddie.video.shot_people import PersonIdentity,person_score,supported_club,publish_people,merge_pose_fragments,BodyClubDetector
 from ghostcaddie.video.shot_metrics import analyze_motion
 
 
@@ -22,6 +22,37 @@ def row(n, *, b=None, c=None,t=None,scene=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_detail_search_cannot_replace_supported_known_golfer_with_wrong_attire(self):
+        full=body()
+        for name in ('left_wrist','right_wrist'):full['keypoints'][name]['point'][1]=90
+        self.assertIsNone(person_score(full,(400,300)))
+        extra=copy.deepcopy(full);extra['appearance']=[1,0,0]
+        detector=BodyClubDetector.__new__(BodyClubDetector)
+        detector.identity=PersonIdentity();detector.identity.anchor=np.array(full['appearance'],float)
+        prediction=mock.Mock(boxes=None)
+        detector.pose=mock.Mock();detector.pose.predict.return_value=[prediction]
+        detector._people=mock.Mock(side_effect=[([full],[full['bbox']])]+[([copy.deepcopy(extra)],[extra['bbox']])]*4)
+        detector._club=mock.Mock(return_value=None)
+        selected,head=detector(np.zeros((300,400,3),np.uint8),detail_frame=np.zeros((600,800,3),np.uint8))
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected['appearance'],full['appearance'])
+        self.assertEqual(selected['acquisition'],'trusted_primary_appearance_reacquisition')
+        self.assertIsNone(head)
+
+    def test_nested_pose_duplicate_merges_only_matching_current_anatomy(self):
+        full=body();upper=copy.deepcopy(full);upper['bbox'][3]=160;upper['confidence']=.8
+        result=merge_pose_fragments([upper,full])
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0]['merged_pose_fragments'],1)
+        self.assertEqual(result[0]['bbox'][3],245)
+
+    def test_overlapping_different_heads_or_attire_remain_ambiguous(self):
+        for kind in ('head','appearance'):
+            first=body();second=copy.deepcopy(first);second['bbox'][3]=160
+            if kind=='head':second['keypoints']['nose']['point'][0]+=10
+            else:second['appearance']=[1,0,0]
+            with self.subTest(kind=kind):self.assertEqual(len(merge_pose_fragments([first,second])),2)
+
     def fixture(self,head=True,shaft=True):
         f=np.full((300,400,3),(60,125,70),np.uint8)
         if shaft:cv2.line(f,(150,155),(195,235),(15,15,15),2)
@@ -157,6 +188,34 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertNotEqual(p.select([body()],(400,300))['track_id'],first['track_id'])
 
 class PrimaryPersonRegressionTests(unittest.TestCase):
+    def warmed(self):
+        identity=PersonIdentity()
+        for _ in range(30):identity.select([body()],(400,300))
+        return identity
+
+    def test_trusted_signature_reacquires_current_partial_golfer_after_cut(self):
+        identity=self.warmed();partial=body()
+        for name in ('left_ankle','right_ankle'):partial['keypoints'].pop(name)
+        result=identity.select([partial],(400,300),cut=True)
+        self.assertIsNotNone(result)
+        self.assertEqual(result['track_id'],2)
+        self.assertNotIn('left_ankle',result['keypoints'])
+        self.assertEqual(result['identity_evidence']['signature_samples'],30)
+
+    def test_signature_does_not_choose_between_similarly_dressed_people(self):
+        identity=self.warmed()
+        self.assertIsNone(identity.select([body(x=100),body(x=250)],(400,300),cut=True))
+
+    def test_known_golfer_loss_cannot_cold_start_other_setup_person(self):
+        identity=self.warmed();other=body();other['appearance']=[1,0,0]
+        self.assertIsNone(identity.select([other],(400,300),cut=True))
+
+    def test_new_clip_clears_the_signature(self):
+        identity=self.warmed();identity.reset(new_clip=True)
+        self.assertIsNone(identity.anchor)
+        other=body();other['appearance']=[1,0,0]
+        self.assertEqual(identity.select([other],(400,300))['track_id'],1)
+
     def test_cropped_upper_body_cannot_inherit_primary_track(self):
         identity=PersonIdentity();identity.select([body()],(400,300))
         operator=body();del operator['keypoints']['nose'];del operator['keypoints']['left_ankle'];del operator['keypoints']['right_ankle']

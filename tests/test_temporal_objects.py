@@ -48,6 +48,7 @@ class TemporalObjectTests(unittest.TestCase):
     def test_broad_rival_cannot_promote_a_narrow_marker(self):
         im=np.full((240,320,3),(60,125,70),np.uint8)
         cv2.ellipse(im,(100,160),(15,4),0,0,360,(235,235,235),-1)
+        cv2.ellipse(im,(100,160),(11,2),0,0,360,(35,35,35),-1)
         cv2.ellipse(im,(220,160),(25,4),0,0,360,(235,235,235),-1)
         proposals=cup_candidates(im)
         self.assertEqual(sorted(p['publishable_cup'] for p in proposals),[False,True])
@@ -91,7 +92,7 @@ class TemporalObjectTests(unittest.TestCase):
     def publication_fixture(self, points=None, camera=True):
         rows=[]
         for n in range(30):
-            p={'point':[100. if points is None else points[n],160.],'size':[31,9],'publishable_cup':True}
+            p={'point':[100. if points is None else points[n],160.],'size':[31,9],'publishable_cup':True,'cup_evidence':{'provenance':'current_pixels','geometry':'enclosed_dark_cup_interior'}}
             rows.append({'frame':n,'scene':0,'rim_proposals':[p],'target':None,'ball':None,
                 'previous_to_current':[[1,0,0],[0,1,0]] if camera and n else None})
         return rows,[(row,row['rim_proposals'][0]) for row in rows]
@@ -99,6 +100,23 @@ class TemporalObjectTests(unittest.TestCase):
         rows,chain=self.publication_fixture()
         for row in rows:
             if row['frame']!=16:row['rim_proposals'].append({'point':[220.,160.],'size':[80,9],'publishable_cup':False})
+        self.assertEqual(cup_publication_runs(rows,[chain]),[])
+    def test_missing_liner_splits_own_aperture_without_erasing_later_good_run(self):
+        rows,chain=self.publication_fixture();p=rows[5]['rim_proposals'][0]
+        p.update(size=[80,9],publishable_cup=False,withheld_reason='pale_liner_unresolved',
+                 aperture_evidence={'geometry':'neutral_aperture_with_dark_lip_and_pale_liner'})
+        runs=cup_publication_runs(rows,[chain])
+        self.assertEqual([r['frame'] for run in runs for r,p in run],list(range(6,30)))
+    def test_unrelated_broad_aperture_remains_an_ambiguity_blocker(self):
+        rows,chain=self.publication_fixture()
+        rows[5]['rim_proposals'].append({'point':[220.,160.],'size':[80,9],'publishable_cup':False,
+            'withheld_reason':'pale_liner_unresolved','aperture_evidence':{'geometry':'neutral_aperture_with_dark_lip_and_pale_liner'}})
+        self.assertEqual(cup_publication_runs(rows,[chain]),[])
+    def test_missing_camera_cannot_explain_away_a_broad_blocker(self):
+        rows,chain=self.publication_fixture();p=rows[5]['rim_proposals'][0]
+        p.update(size=[80,9],publishable_cup=False,withheld_reason='pale_liner_unresolved',
+                 aperture_evidence={'geometry':'neutral_aperture_with_dark_lip_and_pale_liner'})
+        rows[5]['previous_to_current']=None
         self.assertEqual(cup_publication_runs(rows,[chain]),[])
     def test_scattered_stationary_pairs_are_not_a_supported_cup(self):
         rows,chain=self.publication_fixture([100.+6*((n//2)%2) for n in range(30)])
@@ -128,7 +146,8 @@ class TemporalObjectTests(unittest.TestCase):
         frames=[]
         for n in range(25):
             im=np.full((240,320,3),(60,125,70),np.uint8)
-            cv2.ellipse(im,(100,160),(15,4),0,0,360,(235,235,235),-1)
+            cv2.ellipse(im,(100,160),(15,5),0,0,360,(235,235,235),-1)
+            cv2.ellipse(im,(100,160),(11,2),0,0,360,(35,35,35),-1)
             frames.append((n,im))
         with tempfile.TemporaryDirectory() as d,mock.patch('ghostcaddie.video.automatic_shot.decoded_frames',return_value=iter(frames)),mock.patch('ghostcaddie.video.automatic_shot.affine',return_value=(np.array([[1.,0.,0.],[0.,1.,0.]]),{'fixture':'known_static_camera'})):
             obs=observe_video('unlabelled.mp4',{'width':320,'height':240,'frames':25},Path(d),lambda frame:[])

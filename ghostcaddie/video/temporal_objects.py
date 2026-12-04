@@ -6,6 +6,7 @@ LK estimates only associate components and never count as observations.
 """
 import cv2
 import numpy as np
+from .cup_evidence import enclosed_hole, aperture_candidates
 
 
 def sky_candidates(frame):
@@ -49,7 +50,7 @@ def cup_candidates(frame, people=()):
     white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((2,3),np.uint8))
     _, _, stats, centers = cv2.connectedComponentsWithStats(white)
     height, width = gray.shape
-    result = []
+    result = aperture_candidates(hsv, gray, people)
     for stat, center in zip(stats[1:], centers[1:]):
         x,y,w,h,area = map(int,stat);cx,cy=map(float,center)
         if not (8 <= w <= min(240,width*.19) and 1 <= h <= 35 and 2.0 <= w/h <= 35 and area >= 10):
@@ -66,8 +67,15 @@ def cup_candidates(frame, people=()):
         # Long bright scratches with almost no area are not reliable rims.
         if area/(w*h) < .20 or float(gray[y:y+h,x:x+w].max()) - float(np.median(gray[max(0,y-pad):min(height,y+h+pad), max(0,x-pad):min(width,x+w+pad)])) < 35:
             continue
-        result.append({'point':[cx,cy], 'size':[w,h], 'score':float(w),
-                       'method':'visible_flat_cup_rim', 'publishable_cup':w <= 45})
+        if any(p['publishable_cup'] and
+               min(x+w,p['cup_evidence']['bounds'][0]+p['size'][0]+3)>max(x,p['cup_evidence']['bounds'][0]-3)
+               and min(y+h,p['cup_evidence']['bounds'][1]+p['size'][1]+3)>max(y,p['cup_evidence']['bounds'][1]-3)
+               for p in result if p.get('aperture_evidence')):
+            continue  # The liner belongs to this measured full aperture.
+        hole = enclosed_hole(gray, white, (x,y,w,h)) if w <= 45 else None
+        result.append({'point':hole['point'] if hole else [cx,cy], 'size':[w,h], 'score':float(w),
+                       'method':'visible_flat_cup_rim', 'publishable_cup':hole is not None,
+                       'cup_evidence':hole, 'withheld_reason':None if hole else 'complete_dark_interior_unresolved'})
     return result
 
 
@@ -144,19 +152,40 @@ def cup_publication_runs(rows, chains, *, min_support=18):
 
     A broad rival need not survive temporal association to remain ambiguous.
     This conservative whole-view veto can also withhold real cups. Appearance
-    alone still cannot distinguish every solo pale marker from a cup.
+    requires a complete current-pixel interior before temporal publication.
     """
     published=[]
     for chain in chains:
-        if not chain or not all(p.get('publishable_cup',False) for _,p in chain):
+        if not chain:
             continue
         first,last=chain[0][0],chain[-1][0]
-        if any(not p.get('publishable_cup',False)
+        def primary_aperture(row,proposal):
+            if (proposal.get('withheld_reason')!='pale_liner_unresolved'
+                    or not proposal.get('aperture_evidence')):return False
+            anchors=sorted(((abs(r['frame']-row['frame']),r,p) for r,p in chain
+                            if p.get('publishable_cup',False)),key=lambda a:a[0])
+            if not anchors or anchors[0][0]>12:return False
+            _,anchor,point=anchors[0];projected=np.asarray(point['point'],float)
+            step=1 if row['frame']>anchor['frame'] else -1
+            for n in range(anchor['frame']+step,row['frame']+step,step):
+                current=rows[n] if step==1 else rows[n+1]
+                matrix=current.get('previous_to_current')
+                if matrix is None or current.get('scene_boundary',{}).get('cut'):return False
+                matrix=np.asarray(matrix,float)
+                if matrix.shape!=(2,3) or not np.isfinite(matrix).all():return False
+                if step==-1:
+                    try:matrix=np.linalg.inv(np.vstack([matrix,[0,0,1]]))[:2]
+                    except np.linalg.LinAlgError:return False
+                projected=matrix[:,:2]@projected+matrix[:,2]
+            return np.linalg.norm(projected-proposal['point'])<=2.5
+        if any(not p.get('publishable_cup',False) and p['size'][0] > 45
+               and not primary_aperture(row,p)
                for row in rows
                if row['scene']==first['scene'] and first['frame']-12 <= row['frame'] <= last['frame']+12
                for p in row.get('rim_proposals',[])):
             continue
         def usable(row,point):
+            if not point.get('publishable_cup',False):return False
             if row.get('target') is not None:
                 return False  # Preserve stronger flag-supported cup evidence.
             ball=row.get('ball')

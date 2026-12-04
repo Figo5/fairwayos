@@ -22,6 +22,10 @@ import cv2
 import numpy as np
 
 from .green_scene_tracker import affine, candidates, track_ground_anchor
+from .cup_evidence import flag_rim, striped_shaft
+from .scene_boundary import SceneBoundary
+from .cup_interaction import dark_apertures, interaction_cups
+from .ground_ball import ground_components,moving_ground_tracks,confirmed_ground_tracks
 from .source_binding import bind_source, sha256_file
 from .temporal_objects import sky_candidates, cup_candidates, unique_chains, cup_publication_runs
 from .shot_ball_detail import NativeBallSearch, confirmed_detail_chains
@@ -39,21 +43,32 @@ def green_fraction(frame):
     return float(np.mean(mask > 0))
 
 
-def detect_cup(frame):
-    """Find the pale cup beside the foot of a yellow flagstick.
+def detect_cup(frame, *, colors=('yellow',), people=()):
+    """Find a visible pale cup rim beside a supported current flagstick.
 
-    A flag alone or a shaft tip is insufficient. This first detector supports
-    yellow flagsticks, and leaves removed/other-colour poles unresolved.
+    Yellow is the default. Adaptive plans can also search actual
+    white/red stripes; a flag or shaft tip alone never supplies a target.
     """
+    if not colors or any(color not in ('yellow', 'white', 'red') for color in colors):
+        raise ValueError('Unsupported flagstick color search')
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     yellow = cv2.inRange(hsv, np.array([15, 125, 70]), np.array([45, 255, 255]))
-    white = cv2.inRange(hsv, np.array([0, 0, 120]), np.array([179, 65, 255]))
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(yellow)
+    pole = yellow if 'yellow' in colors else np.zeros_like(yellow)
+    if 'white' in colors:
+        neutral = cv2.inRange(hsv, np.array([0, 0, 170]), np.array([179, 65, 255]))
+        # Isolate an actual vertical stripe; a broad white flag is not a pole.
+        neutral = cv2.morphologyEx(neutral, cv2.MORPH_OPEN, np.ones((35, 1), np.uint8))
+        pole = cv2.bitwise_or(pole, neutral)
+    if 'red' in colors:
+        red = cv2.bitwise_or(cv2.inRange(hsv, np.array([0, 125, 70]), np.array([10, 255, 255])),
+                            cv2.inRange(hsv, np.array([170, 125, 70]), np.array([179, 255, 255])))
+        pole = cv2.bitwise_or(pole, red)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(pole)
     choices = []
     height, width = frame.shape[:2]
     for index, stat in enumerate(stats[1:], 1):
         _, _, w, h, area = map(int, stat)
-        if h < max(45, height * .15) or h / w < 8 or area < 25:
+        if h < max(40, height * .05) or h / w < 8 or area < 25:
             continue
         ys, xs = np.nonzero(labels == index)
         bottom = int(ys.max())
@@ -62,25 +77,32 @@ def detect_cup(frame):
         pole_width = max(2., float(np.ptp(base) + 1))
         if pole_width > width * .035:
             continue
-        radius = max(18, int(pole_width * 5))
-        low, high = max(0, int(bottom - 3 * pole_width)), min(height, int(bottom + max(40, 3 * pole_width)))
-        left, right = max(0, int(x - radius)), min(width, int(x + radius))
-        roi = white[low:high, left:right]
-        _, parts, shapes, centers = cv2.connectedComponentsWithStats(roi)
-        pixels = []
-        for j, shape in enumerate(shapes[1:], 1):
-            _, _, cw, ch, count = map(int, shape)
-            cx, cy = centers[j - 1]
-            if (count >= 3 and cw / ch >= 1.25 and abs(left + cx - x) < radius
-                    and abs(low + cy - bottom) < max(38, pole_width * 3)):
-                yy, xx = np.nonzero(parts == j)
-                pixels.extend(zip(xx + left, yy + low))
-        if not pixels:
+        if any(oy > bottom+10 and oy-bottom < height*.5 and oh >= 40 and oh/ow >= 8
+               and abs(ox+ow/2-x) <= max(8,pole_width*3)
+               for ox,oy,ow,oh,_ in stats[1:]):
+            continue  # A stripe joint is not the terminal shaft foot.
+        rim = flag_rim(hsv, x, bottom, pole_width)
+        if rim is None:
+            stripes=striped_shaft(hsv,x,bottom,pole_width)
+            if stripes is not None:
+                rim=flag_rim(hsv,x,bottom,pole_width,minimum_width_ratio=2.5,minimum_height=1,striped=True)
+                if rim is not None:rim['striped_shaft_evidence']=stripes
+        if rim is None:
             continue
-        y = float(np.median(np.array(pixels)[:, 1]))
-        choices.append({'point': [x, y], 'shaft_height': h, 'cup_white_pixels': len(pixels),
-                        'score': h + len(pixels) * .1, 'method': 'yellow_shaft_and_visible_cup'})
-    return max(choices, key=lambda row: row['score']) if choices else None
+        rx, ry, rw, rh = rim['bounds']
+        if any(min(rx+rw, px1+5) > max(rx, px0-5) and min(ry+rh, py1+8) > max(ry, py0-5)
+               for px0, py0, px1, py1 in people):
+            continue  # A trouser stripe and shoe cannot establish a cup.
+        choices.append(dict(rim, shaft_height=h, score=h + rim['size'][0]*.1,
+                            method='yellow_shaft_and_visible_cup'))
+    if len(choices) > 1:
+        ranked = sorted(choices, key=lambda row: row['score'], reverse=True)
+        if ranked[1]['score'] >= ranked[0]['score'] * .85:
+            return None
+    chosen = max(choices, key=lambda row: row['score']) if choices else None
+    if chosen is not None and colors != ('yellow',):
+        chosen['method'] = 'multi_color_shaft_and_visible_cup'
+    return chosen
 
 
 def supported_ball_proposals(frame, boxes):
@@ -205,35 +227,39 @@ def decoded_frames(source, width, height, ffmpeg='ffmpeg'):
 
 
 def track_flag_cup(segment, rows, initializations, read, indices, scene):
-    # A cup needs repeated scene evidence, independently of the ball.
-    cups = [r for r in segment if r.get('cup_proposal')]
-    confirmed = [r for r in cups if any(0 < abs(other['frame'] - r['frame']) <= 2
-                 and np.linalg.norm(np.array(other['cup_proposal']['point']) - r['cup_proposal']['point']) < 30
-                 for other in cups)]
-    if confirmed:
-        cup_seed = max(confirmed, key=lambda r: r['cup_proposal']['score'])
-        cn, point = cup_seed['frame'], cup_seed['cup_proposal']['point']
-        cup_seed['target'] = point
-        initializations.append({'object': 'cup', 'scene': scene, 'frame': cn,
-            'point': point, 'method': 'automatic_visible_cup_and_flagstick'})
-        for direction, ordered in [(-1, [n for n in reversed(indices) if n < cn]),
-                                   (1, [n for n in indices if n > cn])]:
-            prev_gray = cv2.cvtColor(read(cn), cv2.COLOR_BGR2GRAY)
-            tracked = point
-            for n in ordered:
-                gray = cv2.cvtColor(read(n), cv2.COLOR_BGR2GRAY)
-                tracked, quality = track_ground_anchor(prev_gray, gray, tracked)
-                rows[n]['target'], rows[n]['target_quality'] = tracked, quality
-                prev_gray = gray
-                if tracked is None:
-                    break
-        # A one-frame pole/cuff proposal is not a stable cup target.
-        # Repeated detector proposals alone do not establish a track.
-        if sum(r['target'] is not None for r in segment) < 5:
-            for row in segment:
-                if row.get('target_method') != 'current_visible_flat_cup_rim':
-                    row['target'] = None
-            initializations.pop()
+    # Every run acquires from fresh geometry. Failed flow cannot disable later
+    # cups in the same view; it also cannot bridge missing source evidence.
+    run = []
+    previous_gray = None
+
+    def finish():
+        if len(run) >= 5:
+            for row in run:
+                proposal = row['cup_proposal']
+                row['target'] = proposal['point'][:]
+                row['target_method'] = 'current_visible_cup_and_flagstick'
+                row['target_evidence'] = dict(proposal, coordinate_space='analysis_pixels')
+            first = run[0]
+            initializations.append({'object':'cup', 'scene':scene, 'frame':first['frame'],
+                'point':first['target'][:], 'method':'automatic_visible_cup_and_flagstick'})
+        run.clear()
+
+    for row in segment:
+        proposal = row.get('cup_proposal')
+        if not proposal:
+            finish()
+            previous_gray = None
+            continue
+        gray = cv2.cvtColor(read(row['frame']), cv2.COLOR_BGR2GRAY)
+        if run:
+            tracked, quality = track_ground_anchor(previous_gray, gray, run[-1]['cup_proposal']['point'])
+            row['target_quality'] = quality
+            if (row['frame'] != run[-1]['frame']+1 or tracked is None
+                    or np.linalg.norm(np.array(proposal['point'])-tracked) > 8):
+                finish()
+        run.append(row)
+        previous_gray = gray
+    finish()
 
 def head_ball_overlap(club, ball, *, scale=1.):
     separation=float(np.linalg.norm(np.array(club['point'])-ball['point']))
@@ -244,8 +270,11 @@ def head_ball_overlap(club, ball, *, scale=1.):
 
 
 def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step=6, people_detector=None,
-                  semantic_client=None, source_sha256=None):
+                  semantic_client=None, source_sha256=None, tracking_controller=None, role_client=None):
     """Analyze a clip without operator seeds. Cache is temporary and lossless."""
+    if tracking_controller is not None:
+        if tracking_controller.source_sha256 != source_sha256 or sample_step != 6:
+            raise ValueError('Tracking plan source or baseline cadence mismatch')
     if people_detector is not None:
         people_detector.identity.reset(new_clip=True)
     width, height = int(spec['width']), int(spec['height'])
@@ -259,7 +288,7 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
     was_green = False
     was_sky = False
     people = []
-    prev_thumbnail = None
+    boundary_detector = SceneBoundary()
     body_scene = 0
     for n, native in decoded_frames(source, width, height, ffmpeg):
         frame = cv2.resize(native, analysis_size) if scale != 1 else native
@@ -268,8 +297,8 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
         sky_proposals = sky_candidates(frame) if not green else []
         hsv_sky = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         sky = not green and float(np.mean((hsv_sky[:,:,1] < 90) & (hsv_sky[:,:,2] > 150))) >= .55
-        thumb = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 36))
-        cut = prev_thumbnail is not None and float(np.mean(cv2.absdiff(thumb, prev_thumbnail))) > 35
+        boundary = boundary_detector(frame)
+        cut = boundary['cut']
         if cut:
             body_scene += 1
         if (green or sky) and (cut or green != was_green or sky != was_sky):
@@ -278,14 +307,18 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
                'ball': None, 'target': None, 'previous_to_current': None,
                'camera': {'reason': 'no_ground_registration'}, 'ball_proposals': [],
                'sky_proposals': sky_proposals, 'rim_proposals': []}
-        row.update(body=None, clubhead=None, body_scene=body_scene,
+        row.update(body=None, clubhead=None, body_scene=body_scene, scene_boundary=boundary,
                    timestamp_seconds=spec.get('pts', [])[n] if spec.get('pts') else None)
+        active = people_detector is not None and people_detector.identity.previous is not None
+        misses = people_detector.identity.misses if people_detector is not None else 0
+        action = tracking_controller.actions(n, body_scene, active=active, green=green, cut=cut, misses=misses) if tracking_controller else None
         if people_detector is not None:
             # All views, including golfer shots that are not majority green.
             # Skip only empty-view sampling; no carried pose is ever published.
-            active = people_detector.identity.previous is not None
-            if active or n % sample_step == 0 or cut:
-                row['body'], row['clubhead'] = people_detector(frame, cut=cut, detail_frame=native)
+            body_sample = action['body_sample'] if action else (active or n % sample_step == 0 or cut)
+            if body_sample:
+                kwargs = {'force_detail': action['force_detail']} if action else {}
+                row['body'], row['clubhead'] = people_detector(frame, cut=cut, detail_frame=native, **kwargs)
         if detail_search is not None:
             row['detail_ball_candidate_space'] = 'native_source_pixels'
             # Extra native head proposals must not change the existing ball
@@ -293,9 +326,14 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
             ball_exclusion_head = (getattr(people_detector, 'baseline_head', row['clubhead'])
                                    if row['body'] is not None else None)
             row['detail_ball_candidates'] = detail_search(native, row['body'], scale=scale,
+                # Retain the native-detail confirmation cadence and support span.
                 head=ball_exclusion_head, sample=n % sample_step == 0 or cut)
             candidates = row['detail_ball_candidates']
-            if semantic_client is not None and len(candidates) == 1 and candidates[0]['neural_checked']:
+            if semantic_client is not None:
+                candidates = detail_search.semantic_candidates(native,row['body'],scale=scale,
+                    head=ball_exclusion_head,sample=n % sample_step == 0 or cut)
+                row['semantic_ball_candidates'] = candidates
+            if semantic_client is not None and len(candidates) == 1 and candidates[0]['semantic_sample']:
                 from .shot_semantics import component_images
                 semantic_images[n] = component_images(native, candidates[0],
                     semantic_client.directory/'evidence', source_sha256=source_sha256,
@@ -304,14 +342,19 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
             path = cache / f'{n:06d}.png'
             if not cv2.imwrite(str(path), frame):
                 raise RuntimeError('Unable to cache analysis frame')
-            row['cup_proposal'] = detect_cup(frame)
-            if n % sample_step == 0 or not was_green or cut:
+            if (action['ball_sample'] if action else n % sample_step == 0) or not was_green or cut:
                 boxes = detector(frame)
                 people = [b['box'] for b in boxes if b['class_id'] == 0 and b['score'] >= .35]
                 row['ball_proposals'] = supported_ball_proposals(frame, boxes)
+            cup_people = people + ([row['body']['bbox']] if row['body'] else [])
+            row['cup_proposal'] = detect_cup(frame, colors=action['cup_colors'] if action else ('yellow',), people=cup_people)
             row['rim_proposals'] = cup_candidates(frame, people)
+            row['dark_cup_proposals'] = dark_apertures(frame,cup_people)
+            if semantic_client is not None and row['body'] is None:
+                row['ground_ball_candidates']=ground_components(frame,white_ball_components,cup_people,
+                    target=row['cup_proposal']['point'] if row.get('cup_proposal') else None)
         rows.append(row)
-        prev_thumbnail, was_green, was_sky = thumb, green, sky
+        was_green, was_sky = green, sky
     if len(rows) != spec['frames']:
         raise RuntimeError('Decoded frame count disagrees with probed source')
     initializations = []
@@ -405,10 +448,27 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
         for row, point in run:
             row['target'] = point['point'][:]
             row['target_method'] = 'current_visible_flat_cup_rim'
+            row['target_evidence'] = dict(point['cup_evidence'], coordinate_space='analysis_pixels')
         first, point = run[0]  # First actual published support, never chain lead-in.
         initializations.append({'object':'cup','scene':first['scene'],'frame':first['frame'],
             'point':point['point'][:], 'method':'automatic_visible_flat_cup_rim'})
+    interactions=interaction_cups(rows,unique_chains(rows,'dark_cup_proposals',min_support=18,radius=12),
+        lambda n:cv2.imread(str(cache/f'{n:06d}.png')),white_ball_components)
+    previous_interaction=None
+    for row,point in interactions:
+        row['target']=point['point'][:];row['target_method']=point['method']
+        row['target_evidence']=dict(point['cup_evidence'],coordinate_space='analysis_pixels')
+        if previous_interaction!=row['frame']-1:
+            initializations.append({'object':'cup','scene':row['scene'],'frame':row['frame'],
+                'point':point['point'][:],'method':'automatic_aperture_ball_interaction'})
+        previous_interaction=row['frame']
     from .shot_people import publish_people
+    role_diagnostics={'enabled':role_client is not None}
+    if role_client is not None:
+        role_diagnostics.update(role_client.verify(source,spec,rows,source_sha256,analysis_scale=scale))
+    else:
+        from .person_role import apply_role_guard
+        role_diagnostics['removed_frames']=apply_role_guard(rows,{})
     # First apply exactly the existing overlap and body/head publication gates.
     for row in rows:
         if row.get('clubhead') and row.get('ball'):
@@ -482,14 +542,23 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
     semantic_diagnostics = {'enabled': semantic_client is not None, 'published_frames': [],
                             'independent_ground_truth': False, 'provides_coordinates': False}
     if semantic_client is not None:
-        from .shot_semantics import semantic_chains
-        prospective = semantic_chains(rows, sample_step=sample_step, analysis_scale=scale)
-        anchors = sorted({n for r,c in prospective for n in c['confirmation_frames']})
+        from .semantic_track import semantic_track
+        ground_tracks=moving_ground_tracks(rows)
+        ground_anchors={r['frame']:c for chain in ground_tracks for r,c in chain if r['frame']%sample_step==0}
+        if ground_anchors:
+            from .shot_semantics import component_images
+            for n,native in decoded_frames(source,width,height,ffmpeg):
+                if n not in ground_anchors:continue
+                c=ground_anchors[n]
+                current=dict(c,point=(np.asarray(c['point'])/scale).tolist(),size=(np.asarray(c['size'])/scale).tolist())
+                semantic_images[n]=component_images(native,current,semantic_client.directory/'ground_evidence',
+                    source_sha256=source_sha256,frame_number=n,body_height=240/scale)
+        anchors = sorted(semantic_images)
         decisions = semantic_client.classify([semantic_images[n] for n in anchors if n in semantic_images])
         semantic_diagnostics.update(config=semantic_client.config, decisions=decisions,
                                     prospective_anchor_frames=anchors)
         previous_semantic = None
-        for row, c in semantic_chains(rows, decisions=decisions, sample_step=sample_step, analysis_scale=scale):
+        for row, c in semantic_track(rows, decisions, sample_step=sample_step, analysis_scale=scale):
             point = np.asarray(c['point'])*scale;size = np.asarray(c['size'])*scale
             proposed = {'point': point.tolist(), 'size': size.tolist()}
             neighbors = rows[max(0,row['frame']-sample_step):row['frame']+sample_step+1]
@@ -506,7 +575,8 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
                 confirmation_frames=c['confirmation_frames'],
                 confirmation_receipt_keys=[decisions[n]['receipt_key'] for n in c['confirmation_frames']],
                 semantic_model=semantic_client.config['model'], prompt_sha256=semantic_client.config['prompt_sha256'],
-                publication='three_semantic_checks_on_consecutive_current_components')
+                publication='retrospective_semantic_identity_on_current_component_track',
+                identity_confirmation=c['identity_confirmation'],pixel_association=c['pixel_association'])
             row['ball'] = proposed;row['ball_space'] = 'image'
             row['ball_method'] = 'current_native_pose_crop_ai_classified_round_component'
             semantic_diagnostics['published_frames'].append(row['frame'])
@@ -515,12 +585,28 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
                 initializations.append({'object':'ball','scene':row['scene'],'body_scene':row['body_scene'],
                     'frame':row['frame'],'point':point.tolist(),'method':'automatic_native_semantic_ball_chain'})
             previous_semantic = key
+        for row,c in confirmed_ground_tracks(ground_tracks,decisions,sample_step=sample_step):
+            if row['ball'] is not None:continue
+            if row.get('target') and np.linalg.norm(np.asarray(c['point'])-row['target'])<=12:continue
+            row['ball']=dict(c,provenance='current_pixels',context='moving_ground_ai_semantics',
+                area_unit='analysis_pixels_squared',
+                confirmation_receipt_keys=[decisions[n]['receipt_key'] for n in c['confirmation_frames']],
+                semantic_model=semantic_client.config['model'],prompt_sha256=semantic_client.config['prompt_sha256'],
+                publication='registered_moving_component_with_three_semantic_checks')
+            row['ball_method']='current_registered_turf_component_ai_classified_ball';row['ball_space']='image'
+            semantic_diagnostics['published_frames'].append(row['frame'])
+        semantic_diagnostics['ground_track_spans']=[{'first':c[0][0]['frame'],'last':c[-1][0]['frame']} for c in ground_tracks]
     detail_diagnostics = {'enabled':detail_search is not None, 'coordinate_space':'native_source_pixels',
                           'frames':[{'frame':r['frame'],'candidates':r.get('detail_ball_candidates', [])}
                                     for r in rows if r.get('detail_ball_candidates')]}
+    if semantic_client is not None:
+        semantic_diagnostics['candidate_frames']=[{'frame':r['frame'],'candidates':r['semantic_ball_candidates']}
+            for r in rows if r.get('semantic_ball_candidates')]
     for row in rows:
         row.pop('detail_ball_candidates', None)
         row.pop('detail_ball_candidate_space', None)
+        row.pop('semantic_ball_candidates', None)
+        row.pop('ground_ball_candidates', None)
     for row in rows:
         if row.get('body'):
             body = row['body']
@@ -547,15 +633,19 @@ def observe_video(source, spec, cache, detector, *, ffmpeg='ffmpeg', sample_step
             row['previous_to_current'][1][2] /= scale
     for item in initializations:
         item['point'] = [v / scale for v in item['point']]
-    return {'frames': rows, 'initializations': initializations, 'operator_seed_count': 0,
+    result = {'frames': rows, 'initializations': initializations, 'operator_seed_count': 0,
             'head_analysis_frames_supported_only_via_native_joining': head_native_joining_frames,
             'detail_ball_head_overlap_vetoes': head_removals,
             'detail_ball_diagnostics': detail_diagnostics,
             'semantic_ball_diagnostics': semantic_diagnostics,
+            'primary_role_diagnostics':role_diagnostics,
             'method': 'local_yolo11_sports_ball_native_detail_and_temporal_scene_vision', 'analysis_scale': scale,
             'limitations': ['Sports-ball model plus local association, not a validated universal golf detector',
-                'Cup inference requires a repeated pale rim or visible cup-plus-flagstick; textured airborne views may remain unresolved',
+                'Cup publication requires a current turf-surrounded bilateral flag rim or enclosed dark interior; partial flag-free rims remain unresolved',
                 'Camera-aware image trajectory only; no physical speed, airborne 3D or optimized aim']}
+    if tracking_controller is not None:
+        result['adaptive_tracking'] = tracking_controller.summary()
+    return result
 
 
 def verify_output(source, output, *, ffmpeg='ffmpeg', ffprobe='ffprobe'):
@@ -586,7 +676,7 @@ def verify_output(source, output, *, ffmpeg='ffmpeg', ffprobe='ffprobe'):
 
 
 def analyze_shot(source, outdir, *, expected_sha256=None, detector=None, model_path=None, people_detector=None,
-                 ffmpeg='ffmpeg', ffprobe='ffprobe'):
+                 ffmpeg='ffmpeg', ffprobe='ffprobe', adaptive_mode='off', planner=None, plan_file=None):
     """The video is the only end-user input; provider configuration is server-owned."""
     from .shot_render import render_video
     source = Path(source).resolve()
@@ -597,6 +687,24 @@ def analyze_shot(source, outdir, *, expected_sha256=None, detector=None, model_p
     if source == (outdir/'annotated.mp4').resolve():
         raise ValueError('Output directory must not overwrite the input video')
     spec = probe_source(source, ffprobe)
+    if adaptive_mode not in ('off', 'rules', 'deepseek', 'replay'):
+        raise ValueError('Unknown adaptive tracking mode')
+    tracking_controller = None
+    planner_receipt = None
+    if adaptive_mode != 'off':
+        from .adaptive_tracking import survey_video, rule_plans, PlannerClient, TrackingController
+        scenes = survey_video(source, spec, outdir/'tracking_plan/evidence', ffmpeg=ffmpeg)
+        plans = rule_plans(scenes)
+        if adaptive_mode == 'replay':
+            from .adaptive_tracking import RecordedPlanner
+            if plan_file is None:
+                raise ValueError('Recorded AI replay requires a bound plan file')
+            plans, planner_receipt = RecordedPlanner(plan_file).plan(scenes, digest)
+        elif adaptive_mode == 'deepseek':
+            plans, planner_receipt = (planner or PlannerClient(outdir/'tracking_plan/provider')).plan(scenes, digest)
+        tracking_controller = TrackingController(scenes, plans, digest)
+        write_json(outdir/'tracking_plan/survey.json', {'source_sha256': digest, 'scenes': scenes})
+        write_json(outdir/'tracking_plan/plans.json', {'source_sha256': digest, 'mode': adaptive_mode, 'plans': plans})
     model_path = Path(model_path or os.environ.get('FAIRWAY_SHOT_MODEL') or ROOT/'yolo11n.pt')
     if detector is None:
         detector = NeuralBallDetector(model_path)
@@ -608,12 +716,18 @@ def analyze_shot(source, outdir, *, expected_sha256=None, detector=None, model_p
             Path(os.environ.get('FAIRWAY_CLUB_MODEL') or ROOT/'models/research/clubhead-db-best.pt'))
     people_model_hashes = {str(path):sha256_file(path) for path in (people_detector.pose_path, people_detector.head_path)}
     semantic_client = None
-    if os.environ.get('FAIRWAYOS_BALL_VISION') == 'claude-cli':
+    ball_vision = os.environ.get('FAIRWAYOS_BALL_VISION', '')
+    if ball_vision not in ('', 'deepseek'):
+        raise ValueError('Unsupported ball-confirmation provider; use deepseek or unset FAIRWAYOS_BALL_VISION')
+    if ball_vision == 'deepseek':
         from .shot_semantics import SemanticBallClient
         semantic_client = SemanticBallClient(outdir/'semantic_ball')
     with tempfile.TemporaryDirectory(prefix='scene-cache-', dir=outdir) as cache:
+        from .person_role import PrimaryRoleClient
+        role_client=PrimaryRoleClient(outdir/'primary_role') if semantic_client is not None else None
         observations = observe_video(source, spec, Path(cache), detector, ffmpeg=ffmpeg, people_detector=people_detector,
-                                     semantic_client=semantic_client, source_sha256=digest)
+                                     semantic_client=semantic_client, source_sha256=digest, tracking_controller=tracking_controller,
+                                     role_client=role_client)
     analytics = analyze_motion(observations['frames'], source_sha256=digest)
     write_json(outdir/'analytics.json', analytics)
     write_json(outdir/'observations.json', observations)
@@ -639,7 +753,7 @@ def analyze_shot(source, outdir, *, expected_sha256=None, detector=None, model_p
            'source':{'sha256':digest, 'frames':spec['frames'], 'width':int(spec['width']), 'height':int(spec['height'])},
            'layers':{
                'ball':{'state':'partial' if ball_count else 'unavailable', 'method':observations['method'], 'frames_with_observation':ball_count, 'limitations':observations['limitations'][:1]},
-               'cup':{'state':'partial' if cup_count else 'unavailable', 'method':'automatic_cup_detection_and_bidirectional_LK', 'frames_with_observation':cup_count, 'limitations':observations['limitations'][1:2]},
+               'cup':{'state':'partial' if cup_count else 'unavailable', 'method':'current_cup_geometry_with_temporal_support', 'frames_with_observation':cup_count, 'limitations':observations['limitations'][1:2]},
                'body':{'state':'partial' if body_count else 'unavailable', 'method':'current_yolo11_pose_with_primary_person_association', 'frames_with_observation':body_count, 'limitations':['Automatic primary golfer candidate; generic pose and person identity are not independently validated']},
                'clubhead':{'state':'partial' if club_count else 'unavailable', 'method':'current_hand_shaft_and_independent_dark_or_reflective_core_with_native_semantic_fallback', 'frames_with_observation':club_count, 'frames_by_search_resolution':club_resolutions, 'analysis_pixels_published_only_via_native_run_joining':len(observations['head_analysis_frames_supported_only_via_native_joining']), 'limitations':['Research neural and geometric search proposals; independent shaft/core gates, ambiguity veto; blurred, occluded or inseparable ball/head pixels remain unresolved','Native fallback needs a pixel-supported semantic proposal; head center accuracy is unmeasured']}},
            'analytics':analytics,
@@ -651,7 +765,11 @@ def analyze_shot(source, outdir, *, expected_sha256=None, detector=None, model_p
            'verification':verification, 'model':{'weights_sha256':sha256_file(model_path) if model_path.is_file() else None, 'initialization':'automatic neural image proposals; no user coordinates'},
            'body_club_models':{'pose_sha256':sha256_file(people_detector.pose_path), 'club_proposal_sha256':sha256_file(people_detector.head_path), 'club_model_role':'local research search proposal; never sufficient to publish a head'},
            'semantic_ball':observations['semantic_ball_diagnostics'],
+           'primary_role':observations['primary_role_diagnostics'],
            'source_binding':binding}
+    if tracking_controller is not None:
+        doc['adaptive_tracking'] = {'mode': adaptive_mode, **observations['adaptive_tracking'],
+                                    'planner': planner_receipt}
     write_json(outdir/'result.json', doc)
     return doc
 
@@ -661,8 +779,11 @@ def main():
     parser.add_argument('video')
     parser.add_argument('--outdir', required=True)
     parser.add_argument('--expected-sha256')
+    parser.add_argument('--adaptive', choices=('off', 'rules', 'deepseek', 'replay'), default='off')
+    parser.add_argument('--plan-file', help='Source-bound AI plan for the research replay mode')
     args = parser.parse_args()
-    result = analyze_shot(args.video, args.outdir, expected_sha256=args.expected_sha256)
+    result = analyze_shot(args.video, args.outdir, expected_sha256=args.expected_sha256,
+                          adaptive_mode=args.adaptive, plan_file=args.plan_file)
     print(json.dumps(result, allow_nan=False))
 
 

@@ -10,6 +10,7 @@ import math
 
 import cv2
 import numpy as np
+from .pose_visibility import broadcast_graphics,torso_appearance,covered_joints
 
 NAMES = ('nose','left_eye','right_eye','left_ear','right_ear','left_shoulder','right_shoulder',
          'left_elbow','right_elbow','left_wrist','right_wrist','left_hip','right_hip',
@@ -31,6 +32,26 @@ def iou(a, b):
     x0,y0=np.maximum(a[:2],b[:2]);x1,y1=np.minimum(a[2:],b[2:])
     inter=max(0,x1-x0)*max(0,y1-y0)
     return inter/max(1,(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-inter)
+
+
+def merge_pose_fragments(people):
+    """Merge a nested duplicate only when its current head and torso agree."""
+    result=[]
+    for body in sorted(people,key=lambda p:p['confidence'],reverse=True):
+        duplicate=False
+        for other in result:
+            a,b=body['bbox'],other['bbox']
+            x0,y0=np.maximum(a[:2],b[:2]);x1,y1=np.minimum(a[2:],b[2:])
+            overlap=max(0,x1-x0)*max(0,y1-y0)/max(1,min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1])))
+            head,previous=body['keypoints'].get('nose'),other['keypoints'].get('nose')
+            shoulders=centre(body,('left_shoulder','right_shoulder'));prior=centre(other,('left_shoulder','right_shoulder'))
+            if (overlap>=.9 and head and previous and min(head['confidence'],previous['confidence'])>=.8
+                    and np.linalg.norm(np.asarray(head['point'])-previous['point'])<=5
+                    and shoulders is not None and prior is not None and np.linalg.norm(shoulders-prior)<=12
+                    and np.linalg.norm(np.asarray(body['appearance'])-other['appearance'])<=.15):
+                duplicate=True;other['merged_pose_fragments']=other.get('merged_pose_fragments',0)+1;break
+        if not duplicate:result.append(body)
+    return result
 
 
 def person_score(body, image_size):
@@ -62,22 +83,60 @@ def person_score(body, image_size):
 class PersonIdentity:
     def __init__(self):
         self.previous=None;self.next_id=1;self.misses=0
+        self.anchor=None;self.anchor_samples=[];self.anchor_track=None
 
     def reset(self, *, new_clip=False):
         self.previous=None;self.misses=0
-        if new_clip:self.next_id=1
+        if new_clip:
+            self.next_id=1;self.anchor=None;self.anchor_samples=[];self.anchor_track=None
+
+    def reacquisition_score(self, body):
+        """A frozen action-acquired signature can match a fresh partial pose.
+
+        It cannot cold-start a person or invent hidden joints. Competing similar
+        people still abstain; a reacquired view receives a new track ID.
+        """
+        if self.anchor is None:
+            return None
+        kp=body['keypoints']
+        head_supported=(kp.get('nose',{}).get('confidence',0)>=.6 or
+                        max(kp.get(n,{}).get('confidence',0) for n in ('left_ear','right_ear'))>=.75)
+        complete_legs=all(kp.get(n,{}).get('confidence',0)>=.85 for n in ('left_ankle','right_ankle'))
+        hips_supported=all(kp.get(n,{}).get('confidence',0)>=.75 for n in ('left_hip','right_hip'))
+        if (not (head_supported or (complete_legs and hips_supported))
+                or not all(kp.get(n,{}).get('confidence',0)>=.75 for n in ('left_shoulder','right_shoulder'))):
+            return None
+        appearance=np.asarray(body['appearance'],float)
+        if appearance.shape!=self.anchor.shape or not np.isfinite(appearance).all():
+            return None
+        distance=float(np.linalg.norm(appearance-self.anchor))
+        threshold=.20
+        if len(appearance)==16:
+            # Nearby neutral brightness bins can change with sun/shade. Keep
+            # chromatic mass and hue strict so a white/blue bib cannot match.
+            hue=float(np.linalg.norm(appearance[:12]-self.anchor[:12]))
+            neutral_mass=abs(float(appearance[12:].sum()-self.anchor[12:].sum()))
+            neutral_shift=float(np.abs(np.cumsum(appearance[12:]-self.anchor[12:])).sum()/3)
+            if hue>.15 or neutral_mass>.12:return None
+            distance=float(np.hypot(hue,neutral_shift));threshold=.36
+        return 1-distance if distance<=threshold else None
 
     def select(self, people, image_size, *, cut=False):
         if cut:self.reset()
-        ranked=[]
+        ranked=[];reacquisition_matches=0
         for body in people:
             w,h=image_size;b=body['bbox'];kp=body['keypoints']
+            reacquired=self.reacquisition_score(body)
+            if (reacquired is not None and b[3]-b[1]<h*.25
+                    and person_score(body,image_size) is None):reacquired=None
+            if self.previous is None and self.anchor is not None and reacquired is None:
+                continue  # Losing the known golfer cannot cold-start a caddie.
             # Cropped foreground crew/caddies cannot inherit the player's track.
             # Need current head plus a foot, not a confident upper-body box alone.
             head=kp.get('nose')
             feet=[kp[n] for n in ('left_ankle','right_ankle') if n in kp]
             rear=rear_subject_score(body,(w,h)) if self.previous is None else None
-            if ((self.previous is None and (head is None or head['confidence']<.6) and rear is None)
+            if reacquired is None and ((self.previous is None and (head is None or head['confidence']<.6) and rear is None)
                     or not any(p['confidence']>=.6 for p in feet)
                     or b[0]<=w*.01 or b[2]>=w*.99 or b[1]<=h*.01 or b[3]>=h*.99):
                 continue
@@ -90,15 +149,20 @@ class PersonIdentity:
                 if np.linalg.norm(np.array(body['appearance'])-self.previous['appearance'])>.45:continue
                 score=overlap
             else:
-                if body.get('crowded_acquisition'):
+                if body.get('crowded_acquisition') and reacquired is None:
                     continue
-                score=person_score(body,image_size)
+                score=reacquired if reacquired is not None else person_score(body,image_size)
                 if score is None:score=rear
                 if score is None:continue
+                if reacquired is not None:
+                    reacquisition_matches+=1
+                    body['acquisition']='trusted_primary_appearance_reacquisition'
+                    body['identity_evidence']={'signature_samples':30,'appearance_distance':1-reacquired,
+                                               'current_pose_required':True,'named_identity_verified':False}
                 if rear is not None and person_score(body,image_size) is None:body['acquisition']='complete_rear_subject_pose'
             ranked.append((score,body))
         ranked.sort(key=lambda pair:pair[0],reverse=True)
-        if not ranked or (len(ranked)>1 and ranked[0][0]-ranked[1][0]<.12):
+        if not ranked or reacquisition_matches>1 or (len(ranked)>1 and ranked[0][0]-ranked[1][0]<.12):
             self.misses+=1
             if self.misses>=3:self.reset()
             return None
@@ -109,6 +173,13 @@ class PersonIdentity:
             body['track_id']=self.previous['track_id']
             if self.previous.get('acquisition')=='complete_rear_subject_pose' and body['keypoints'].get('nose',{}).get('confidence',0)<.6:
                 body['acquisition']='complete_rear_subject_pose'
+        if self.anchor is None and not body.get('crowded_acquisition') and person_score(body,image_size) is not None:
+            if self.anchor_track!=body['track_id']:
+                self.anchor_samples=[];self.anchor_track=body['track_id']
+            self.anchor_samples.append(np.asarray(body['appearance'],float).copy())
+            if len(self.anchor_samples)>=30:
+                signature=np.median(self.anchor_samples[-30:],axis=0)
+                self.anchor=signature/max(float(signature.sum()),1e-9)
         self.previous=body;self.misses=0
         return body
 
@@ -418,7 +489,7 @@ def native_club_detail(frame, body, native, model):
     h,w=frame.shape[:2];nh,nw=native.shape[:2]
     fx,fy=w/nw,h/nh
     # Exact uniform mapping keeps the export's single-scale round trip exact.
-    if fx>=1 or fy>=1 or not math.isclose(fx,fy,rel_tol=1e-9):return None
+    if fx>1 or fy>1 or not math.isclose(fx,fy,rel_tol=1e-9):return None
     current=copy.deepcopy(body)
     current['bbox']=[v/(fx if i%2==0 else fy) for i,v in enumerate(body['bbox'])]
     for value in current['keypoints'].values():
@@ -477,41 +548,41 @@ class BodyClubDetector:
 
     def _people(self, frame, result, *, origin=(0,0), factors=(1,1), detail=False):
         people=[];h,w=frame.shape[:2];ox,oy=origin;fx,fy=factors
+        graphics=broadcast_graphics(frame)
         all_boxes=[[x0*fx+ox,y0*fy+oy,x1*fx+ox,y1*fy+oy] for x0,y0,x1,y1 in result.boxes.xyxy.tolist()] if result.boxes is not None else []
         if result.keypoints is not None and result.keypoints.conf is not None:
             for index,box in enumerate(result.boxes):
                 bbox=all_boxes[index];kp=result.keypoints.data[index].tolist()
                 points={NAMES[i]:{'point':[x*fx+ox,y*fy+oy],'confidence':score} for i,(x,y,score) in enumerate(kp)
                         if score>=.5 and 0<x*fx+ox<w and 0<y*fy+oy<h}
-                if not all(n in points for n in ('left_shoulder','right_shoulder','left_hip','right_hip')):continue
+                if not all(n in points for n in ('left_shoulder','right_shoulder')):continue
                 shoulder=np.mean([points[n]['point'] for n in ('left_shoulder','right_shoulder')],axis=0)
-                hip=np.mean([points[n]['point'] for n in ('left_hip','right_hip')],axis=0)
-                if np.linalg.norm(shoulder-hip)<max(12,(bbox[3]-bbox[1])*.07):continue
-                x0,y0=np.minimum(shoulder,hip).astype(int);x1,y1=np.maximum(shoulder,hip).astype(int)
-                x0=max(0,x0-10);x1=min(w,max(x0+1,x1+10));y0=max(0,y0);y1=min(h,max(y0+1,y1))
-                patch=cv2.cvtColor(frame[y0:y1,x0:x1],cv2.COLOR_BGR2HSV)
-                # Saturated hue plus a neutral-value channel supports grey shirts.
-                saturation=(patch[:,:,1]>=40).astype(np.uint8)*255
-                hist=cv2.calcHist([patch],[0],saturation,[12],[0,180]).ravel()
-                neutral=cv2.calcHist([patch],[2],255-saturation,[4],[0,256]).ravel()
-                hist=np.r_[hist,neutral];hist=hist/max(1,hist.sum())
+                if all(n in points for n in ('left_hip','right_hip')):
+                    hip=np.mean([points[n]['point'] for n in ('left_hip','right_hip')],axis=0)
+                    if np.linalg.norm(shoulder-hip)<max(12,(bbox[3]-bbox[1])*.07):continue
+                hist=torso_appearance(frame,points,bbox,graphics)
+                if hist is None:continue
+                hidden=covered_joints(points,bbox,graphics)
+                points={n:v for n,v in points.items() if n not in hidden}
                 bh=bbox[3]-bbox[1];cx=(bbox[0]+bbox[2])/2
                 crowded=any(other_index!=index and other[3]-other[1]>=bh*.5
                             and abs((other[0]+other[2])/2-cx)<bh*.8
                             and min(other[3],bbox[3])-max(other[1],bbox[1])>bh*.4
                             for other_index,other in enumerate(all_boxes))
                 people.append({'bbox':bbox,'keypoints':points,'confidence':float(box.conf.item()),'crowded_acquisition':crowded,
-                               'appearance':hist.tolist(),'method':'current_yolo11_pose_detail' if detail else 'current_yolo11_pose','provenance':'current_pixels'})
-        return people,all_boxes
+                               'appearance':hist,'appearance_method':'masked_torso_hue_and_low_light_neutral',
+                               'withheld_graphic_keypoints':hidden,
+                               'method':'current_yolo11_pose_detail' if detail else 'current_yolo11_pose','provenance':'current_pixels'})
+        return merge_pose_fragments(people),all_boxes
 
-    def __call__(self, frame, *, cut=False, detail_frame=None):
+    def __call__(self, frame, *, cut=False, detail_frame=None, force_detail=False):
         self.baseline_head=None
         if cut:self.identity.reset()
         result=self.pose.predict(frame,imgsz=960,conf=.4,device='cpu',verbose=False)[0]
         people,all_boxes=self._people(frame,result);h,w=frame.shape[:2]
         # Detail crops only propose fresh poses. A previous box provides a search
         # region, never coordinates to publish. No detail pose is carried forward.
-        need_detail=(self.identity.previous is None and not any(person_score(p,(w,h)) is not None for p in people)) or (self.identity.previous is not None and self.identity.previous.get('method')=='current_yolo11_pose_detail')
+        need_detail=force_detail or (self.identity.previous is None and not any(person_score(p,(w,h)) is not None for p in people)) or (self.identity.previous is not None and self.identity.previous.get('method')=='current_yolo11_pose_detail')
         if need_detail and detail_frame is not None:
             nh,nw=detail_frame.shape[:2];fx,fy=w/nw,h/nh
             if self.identity.previous is not None and not cut:
@@ -532,7 +603,9 @@ class BodyClubDetector:
                 for p in extra:
                     matches=[i for i,old in enumerate(people) if iou(p['bbox'],old['bbox'])>.5]
                     if not matches:people.append(p)
-                    elif person_score(people[matches[0]],(w,h)) is None:people[matches[0]]=p
+                    elif (person_score(people[matches[0]],(w,h)) is None
+                          and self.identity.reacquisition_score(people[matches[0]]) is None):
+                        people[matches[0]]=p
                 for box in boxes:
                     if not any(iou(box,old)>.8 for old in all_boxes):all_boxes.append(box)
             for p in people:
@@ -566,4 +639,11 @@ class BodyClubDetector:
                            or gd.get('core_ambiguous') or learned is not None or geometric is not None)
         if head is None and detail_frame is not None and not baseline_withheld:
             head=native_club_detail(frame,body,detail_frame,self.head)
+        graphics=broadcast_graphics(frame)
+        if self.baseline_head is not None:
+            x,y=map(round,self.baseline_head['point'])
+            if 0<=x<frame.shape[1] and 0<=y<frame.shape[0] and graphics[y,x]:self.baseline_head=None
+        if head is not None:
+            x,y=map(round,head['point'])
+            if 0<=x<frame.shape[1] and 0<=y<frame.shape[0] and graphics[y,x]:head=None
         return head

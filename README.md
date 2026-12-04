@@ -4,6 +4,8 @@ Upload a golf clip and receive an annotated video with supported video-motion an
 
 **Status: paused at the October 7, 2026 development checkpoint.** The upload flow and presentation work. Tracking is partial, wrong-object/person locks remain possible, and independent accuracy has not been established. This is a research prototype, not a finished launch monitor or a production golf tracker.
 
+An opt-in [adaptive-tracking pilot](docs/adaptive-tracking-pilot.md) adds scene planning and bounded local search actions. The original workflow remains the default.
+
 ## What it does
 
 FairwayOS ingests a golf clip and emits an annotated video plus per-clip observations for the ball, clubhead, golfer and cup, with no manual tracking points. The October 7, 2026 checkpoint was evaluated on 33 clips (23 from the 2019 Masters, 10 from newer PGA TOUR events), totalling 13,280 frames. Demo videos derived from copyrighted broadcast footage are not distributed here; the table below describes that evaluation run.
@@ -54,17 +56,19 @@ Weights are not distributed. The clubhead checkpoint remains research-only under
 
 Open `http://127.0.0.1:8790/`. Inputs are bounded to 180 seconds / 6,000 frames. Outputs: `annotated.mp4`, `result.json`, `observations.json`, `analytics.json` and `verification.json`. Exports preserve native dimensions and presentation timestamps; compatible source audio is copied and checked. Odd dimensions receive padding for H.264. Successful upload processing starts a one-hour review/download window; download results to retain them. `/review` preserves the older assisted diagnostic UI.
 
-### Optional cloud AI ball confirmation
+### Optional DeepSeek ball confirmation
 
-The published checkpoint used `FAIRWAYOS_BALL_VISION=claude-cli`. An administrator configures an authenticated Claude CLI once before starting the server. Claude Opus 5.5 classifies existing native image components and supplies no coordinates. This sends bounded source-image crops to the configured cloud provider. With the variable unset, processing uses the local route and may produce different ball coverage. Provider failures abstain; AI decisions can vary across runs.
+FairwayOS now uses DeepSeek for bounded cloud classification and adaptive planning. The administrator configures one existing connection: `DEEPSEEK_API_KEY` for the direct API, or the existing OpenCode Go connection for local coding research. No provider subprocesses or other-model fallbacks are used. `FAIRWAY_DEEPSEEK_PROVIDER` explicitly selects `deepseek` or `opencode-go`; `FAIRWAY_DEEPSEEK_VISION_MODEL` selects a DeepSeek image-capable model.
 
 ```sh
-export FAIRWAYOS_BALL_VISION=claude-cli
-.venv/bin/python -m ghostcaddie.upload.server \
-  --root /tmp/fairwayos-uploads --port 8790
+export FAIRWAYOS_BALL_VISION=deepseek
+.venv/bin/python -m ghostcaddie.upload.server --root /tmp/fairwayos-uploads --port 8790
+
+# Opt-in live scene planning for a local clip:
+.venv/bin/python -m ghostcaddie.video.automatic_shot clip.mp4 --outdir out/deepseek --adaptive deepseek
 ```
 
-The user still provides only a video. AI confirmation does not resolve invisible objects or provide physical calibration. Details: [automatic workflow](docs/automatic-shot-workflow.md).
+This sends bounded source-image crops to the selected DeepSeek connection. The model classifies existing components without supplying coordinates. Invalid/uncertain responses and provider failures abstain. The video remains the user's only input. Historical October 7 exports retain their original provider receipts; the current route does not reproduce them automatically. Legacy provider settings fail explicitly. Details: [automatic workflow](docs/automatic-shot-workflow.md) and [adaptive-tracking pilot](docs/adaptive-tracking-pilot.md).
 
 ## Resume here
 

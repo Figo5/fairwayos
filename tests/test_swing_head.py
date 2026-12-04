@@ -159,8 +159,9 @@ class SwingHeadTests(unittest.TestCase):
         mask, image = fixture(core_color=(60, 60, 62))
         head = policy()
         head.step(0, mask, image)
-        ball_mask = np.zeros((110, 110), bool)
-        cv2.circle(ball_mask, (40, 50), 8, True, -1)
+        ball_mask = np.zeros((110, 110), np.uint8)
+        cv2.circle(ball_mask, (40, 50), 8, 1, -1)
+        ball_mask = ball_mask.astype(bool)
         ball_image = np.full((110, 110, 3), (50, 120, 60), np.uint8)
         ball_image[ball_mask] = (243, 245, 247)
         point, raw = head.step(1, ball_mask, ball_image)
@@ -170,8 +171,9 @@ class SwingHeadTests(unittest.TestCase):
                             for c in raw['identity_checks']))
 
     def test_round_bright_seed_is_refused(self):
-        ball_mask = np.zeros((110, 110), bool)
-        cv2.circle(ball_mask, (40, 50), 8, True, -1)
+        ball_mask = np.zeros((110, 110), np.uint8)
+        cv2.circle(ball_mask, (40, 50), 8, 1, -1)
+        ball_mask = ball_mask.astype(bool)
         ball_image = np.full((110, 110, 3), (50, 120, 60), np.uint8)
         ball_image[ball_mask] = (243, 245, 247)
         head = policy()
