@@ -13,6 +13,11 @@ shot-intelligence = ["av>=16,<17", "ultralytics>=8.3,<9", "Pillow>=10"]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.packages.find]
+# The repo root also holds data/, which flat-layout auto-discovery treats as a
+# second top-level package and refuses to build.
+include = ["ghostcaddie*"]
+
 [tool.pytest.ini_options]
 # Never collect historical experiments or generated scripts under ignored out/.
 testpaths = ["tests"]
