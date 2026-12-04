@@ -8,6 +8,24 @@ import cv2
 import numpy as np
 
 
+def neutral_ball_components(hsv):
+    """Detached neutral highlights including shaded balls, for AI proposals.
+
+    This channel cannot establish a ball by appearance alone. Near-player
+    anatomy/turf separation and repeated semantic confirmation still apply.
+    """
+    gray=cv2.cvtColor(cv2.cvtColor(hsv,cv2.COLOR_HSV2BGR),cv2.COLOR_BGR2GRAY)
+    background=cv2.morphologyEx(gray,cv2.MORPH_OPEN,np.ones((61,61),np.uint8))
+    mask=((hsv[:,:,1]<65)&(hsv[:,:,2]>=140)&(cv2.subtract(gray,background)>=20)).astype(np.uint8)
+    _,_,stats,centers=cv2.connectedComponentsWithStats(mask)
+    result=[]
+    for stat,center in zip(stats[1:],centers[1:]):
+        _,_,w,h,area=map(int,stat)
+        if 3<=area<=4000 and max(w,h)<100 and .6<w/h<1.8 and area/(w*h)>.4:
+            result.append({'point':center.tolist(),'size':[w,h],'area':area})
+    return result
+
+
 def near_player_components(frame, body, components, green_fraction, *, scale=1., head=None):
     """Locate bounded native searches from a fresh analysis-coordinate pose."""
     if not body or body.get('provenance') != 'current_pixels':
@@ -93,6 +111,11 @@ def aligned_neural_score(component, boxes):
 class NativeBallSearch:
     def __init__(self, model, components, green_fraction):
         self.model, self.components, self.green_fraction = model, components, green_fraction
+
+    def semantic_candidates(self, frame, body, *, scale=1., head=None, sample=False):
+        candidates=near_player_components(frame,body,neutral_ball_components,self.green_fraction,
+                                          scale=scale,head=head)
+        return [dict(c,semantic_sample=sample,proposal_method='current_neutral_local_contrast_component') for c in candidates]
 
     def __call__(self, frame, body, *, scale=1., head=None, sample=False):
         candidates = near_player_components(frame, body, self.components,

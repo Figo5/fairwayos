@@ -48,11 +48,17 @@ def test_native_ambiguity_or_shaft_head_disagreement_cannot_publish(kind):
         assert native_club_detail(f,body(),native,model()) is None
 
 
-@pytest.mark.parametrize('shape',[(180,240),(360,500)])
-def test_native_search_requires_downscaled_uniform_source(shape):
+@pytest.mark.parametrize('shape',[(90,120),(360,500)])
+def test_native_search_requires_uniform_source_at_least_analysis_size(shape):
     m=model();f=np.zeros((180,240,3),np.uint8)
     assert native_club_detail(f,body(),np.zeros((*shape,3),np.uint8),m) is None
     m.predict.assert_not_called()
+
+
+def test_equal_resolution_crop_can_search_but_cannot_publish_without_pixels():
+    m=model();frame=np.zeros((180,240,3),np.uint8)
+    assert native_club_detail(frame,body(),frame,m) is None
+    m.predict.assert_called_once()
 
 
 def test_missing_current_hands_cannot_run_native_proposal_search():

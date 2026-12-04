@@ -61,6 +61,20 @@ def body_card(angle_text, club_text):
     return np.array(image)
 
 
+@lru_cache(16)
+def visibility_card(ball, club, body, cup):
+    image = Image.new('RGBA', (244, 120))
+    d = ImageDraw.Draw(image)
+    d.rounded_rectangle((0, 0, 243, 119), 11, fill=(9, 26, 22, 217))
+    d.text((15, 10), 'CURRENT OBSERVATIONS', font=font(12, True), fill=(235, 242, 229))
+    for i, (label, present) in enumerate(zip(('Ball', 'Clubhead', 'Golfer', 'Cup'), (ball, club, body, cup))):
+        y = 35 + i*20
+        d.text((15, y), label, font=font(13), fill=(194, 215, 199))
+        d.text((102, y), 'observed' if present else 'unresolved', font=font(13),
+               fill=(163, 236, 185) if present else (175, 183, 177))
+    return np.array(image)
+
+
 def blend(frame, rgba, x, y, scale, mask):
     rgba = cv2.resize(rgba, (max(1, round(rgba.shape[1]*scale)), max(1, round(rgba.shape[0]*scale))))
     h, w = rgba.shape[:2]
@@ -139,8 +153,10 @@ def compose(frame, row, trail):
         club_text = f'Club image motion: {round(speed)} px/s' if speed is not None else ('Clubhead observed' if club else 'Clubhead unresolved')
         blend(out, body_card(angle_text, club_text), width-277*scale, 24*scale, scale, mask)
     ball_kind = ('detail' if row.get('ball', {}).get('context') in ('near_player_native_detail','near_player_ai_semantics')
-                 else ('air' if row.get('ball_space') == 'image' else 'ball')) if point else 'following'
+                 else ('air' if row.get('view') == 'sky' and row.get('ball_space') == 'image' else 'ball')) if point else 'following'
     blend(out, card(ball_kind), 25*scale, height-98*scale, scale, mask)
+    blend(out, visibility_card(bool(point), bool(club), bool(body), bool(target)),
+          width-269*scale, height-173*scale, scale, mask)
     cv2.putText(out, 'AUTOMATIC VIDEO ANALYSIS', (max(0, width-round(307*scale)), height-round(29*scale)),
                 cv2.FONT_HERSHEY_SIMPLEX, max(.25, .44*scale), (238, 245, 225), 1, cv2.LINE_AA)
     mask[max(0, height-round(48*scale)):height-round(12*scale), max(0, width-round(318*scale)):] = 255

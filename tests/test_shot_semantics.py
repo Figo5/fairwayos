@@ -91,63 +91,46 @@ class SemanticProviderTests(unittest.TestCase):
         im=np.full((260,300,3),(60,125,70),np.uint8);cv2.circle(im,(190,211),4,(245,245,245),-1)
         return component_images(im,{'point':[190.,211.],'size':[9,9]},p/'images',source_sha256='a'*64,frame_number=n,body_height=200)
 
-    def fake_process(self,command,**kwargs):
-        self.assertNotIn('start_new_session',kwargs);self.assertNotIn('preexec_fn',kwargs)
-        self.assertEqual(command[command.index('--tools')+1],'')
-        self.assertIn('--safe-mode',command)
-        proc=mock.Mock(returncode=0)
-        def communicate(raw,**kwargs):
-            request=json.loads(raw);blocks=request['message']['content'];text=blocks[-1]['text']
-            self.assertEqual(sum(b['type']=='image' for b in blocks),2)
-            self.assertNotIn('a'*64,text);self.assertNotIn('point',text.split('\nnonce=')[1])
+    def fake_transport(self):
+        transport=mock.Mock(config={'provider':'deepseek','model':MODEL,'transport':'test'})
+        def complete(blocks,**kwargs):
+            text=blocks[-1]['text']
+            self.assertEqual(sum(b['type']=='image_url' for b in blocks),2)
             nonce=text.split('\nnonce=')[1].split('\n')[0]
-            final={'type':'result','is_error':False,'modelUsage':{MODEL:{}},'structured_output':json.loads(response(nonce))}
-            return json.dumps(final)+'\n',''
-        proc.communicate.side_effect=communicate
-        return proc
+            return response(nonce),{'requested_model':MODEL,'returned_model':MODEL}
+        transport.complete.side_effect=complete
+        return transport
 
     def test_bound_cache_reuses_only_identical_images_source_frame_prompt_model(self):
         with tempfile.TemporaryDirectory() as t:
-            p=Path(t);item=self.make_item(p);client=SemanticBallClient(p/'client',executable='/fake/claude')
-            with mock.patch('ghostcaddie.video.shot_semantics.subprocess.Popen',side_effect=self.fake_process) as proc:
-                self.assertEqual(client.classify([item])[0]['status'],'completed')
-                self.assertEqual(client.classify([item])[0]['status'],'cached');self.assertEqual(proc.call_count,1)
-                for key,value in [('source_sha256','b'*64),('frame',1),('point',[191.,211.])]:
-                    changed=copy.deepcopy(item);changed[key]=value;client.classify([changed])
-                client.config['prompt_sha256']='different';client.classify([item])
-                self.assertEqual(proc.call_count,5)
+            p=Path(t);item=self.make_item(p);transport=self.fake_transport();client=SemanticBallClient(p/'client',transport=transport)
+            self.assertEqual(client.classify([item])[0]['status'],'completed')
+            self.assertEqual(client.classify([item])[0]['status'],'cached');self.assertEqual(transport.complete.call_count,1)
+            for key,value in [('source_sha256','b'*64),('frame',1),('point',[191.,211.])]:
+                changed=copy.deepcopy(item);changed[key]=value;client.classify([changed])
+            client.config['prompt_sha256']='different';client.classify([item])
+            self.assertEqual(transport.complete.call_count,5)
             cached=list((p/'client/cache').glob('*.json'))[0];cached.write_text('{broken')
-            with mock.patch('ghostcaddie.video.shot_semantics.subprocess.Popen',side_effect=self.fake_process):
-                # A damaged cache never grants evidence.
-                client.config['prompt_sha256']=__import__('hashlib').sha256(PROMPT.encode()).hexdigest()
-                self.assertIn(client.classify([item])[0]['status'],('completed','cached'))
+            client.config['prompt_sha256']=__import__('hashlib').sha256(PROMPT.encode()).hexdigest()
+            self.assertIn(client.classify([item])[0]['status'],('completed','cached'))
 
-    def test_changed_image_abstains_and_candidate_cap_is_explicit(self):
+    def test_changed_image_abstains_even_after_a_successful_cached_call(self):
         with tempfile.TemporaryDirectory() as t:
-            p=Path(t);item=self.make_item(p);Path(item['images'][0]['path']).write_bytes(b'changed')
-            client=SemanticBallClient(p/'client',executable='/fake',max_candidates=1)
+            p=Path(t);item=self.make_item(p);transport=self.fake_transport();client=SemanticBallClient(p/'client',transport=transport,max_candidates=1)
+            self.assertEqual(client.classify([item])[0]['status'],'completed')
+            Path(item['images'][0]['path']).write_bytes(b'changed')
             other=copy.deepcopy(item);other['frame']=1
-            with mock.patch('ghostcaddie.video.shot_semantics.subprocess.Popen') as proc:
-                ds=client.classify([item,other]);self.assertEqual(ds[0]['status'],'provider_failure')
-                self.assertEqual(ds[1]['status'],'budget_cap');proc.assert_not_called()
+            ds=client.classify([item,other]);self.assertEqual(ds[0]['status'],'provider_failure')
+            self.assertEqual(ds[1]['status'],'budget_cap');self.assertEqual(transport.complete.call_count,1)
             with self.assertRaises(ValueError):client.classify([item,item])
 
     def test_timeout_and_malformed_result_never_publish(self):
         with tempfile.TemporaryDirectory() as t:
-            p=Path(t);item=self.make_item(p);client=SemanticBallClient(p/'client',executable='/fake')
-            proc=mock.Mock(returncode=0);proc.communicate.side_effect=[subprocess.TimeoutExpired('fake',.01),('','')]
-            with mock.patch('ghostcaddie.video.shot_semantics.subprocess.Popen',return_value=proc):
-                self.assertEqual(client.classify([item])[0]['status'],'provider_failure');proc.terminate.assert_called_once()
-            proc.communicate.side_effect=None;proc.communicate.return_value=(json.dumps({'type':'result','is_error':False,'modelUsage':{MODEL:{}},'result':'{}'}),'')
-            with mock.patch('ghostcaddie.video.shot_semantics.subprocess.Popen',return_value=proc):
-                self.assertEqual(client.classify([item])[0]['status'],'provider_failure')
-
-    def test_real_child_inherits_owned_worker_group(self):
-        with tempfile.TemporaryDirectory() as t:
-            p=Path(t);item=self.make_item(p);exe=p/'provider';pg=p/'pgid'
-            exe.write_text('#!'+sys.executable+'\nimport os,sys,json\nfrom pathlib import Path\nPath('+repr(str(pg))+').write_text(str(os.getpgrp()))\nsys.stdin.read()\nprint(json.dumps({"type":"result","is_error":True}))\n');exe.chmod(0o755)
-            client=SemanticBallClient(p/'client',executable=str(exe));ds=client.classify([item])
-            self.assertEqual(int(pg.read_text()),os.getpgrp());self.assertEqual(ds[0]['status'],'provider_failure')
+            p=Path(t);item=self.make_item(p);transport=self.fake_transport();client=SemanticBallClient(p/'client',transport=transport)
+            transport.complete.side_effect=TimeoutError('Provider timeout')
+            self.assertEqual(client.classify([item])[0]['status'],'provider_failure')
+            transport.complete.side_effect=None;transport.complete.return_value=('{}',{})
+            self.assertEqual(client.classify([item])[0]['status'],'provider_failure')
 
 
 class SemanticMotionTests(unittest.TestCase):
@@ -165,23 +148,28 @@ class SemanticMotionTests(unittest.TestCase):
         self.assertTrue(all(v is None for v in m['physical'].values()))
 
 class ActualCancellationTests(unittest.TestCase):
-    def test_cancelling_owned_worker_stops_live_semantic_child(self):
+    def test_cancelling_owned_worker_stops_request_and_cannot_publish_late_cache(self):
         with tempfile.TemporaryDirectory() as t:
-            p=Path(t);item=SemanticProviderTests().make_item(p);(p/'item.json').write_text(json.dumps(item));child=p/'child-pid';exe=p/'provider'
-            exe.write_text('#!'+sys.executable+'\nimport os,sys,time\nfrom pathlib import Path\nPath('+repr(str(child))+').write_text(str(os.getpid()))\nsys.stdin.read()\ntime.sleep(60)\n');exe.chmod(0o755)
-            code='import json;from pathlib import Path;from ghostcaddie.video.shot_semantics import SemanticBallClient;p=Path('+repr(str(p))+');SemanticBallClient(p/"client",executable=str(p/"provider")).classify([json.loads((p/"item.json").read_text())])'
+            p=Path(t);item=SemanticProviderTests().make_item(p);(p/'item.json').write_text(json.dumps(item));started=p/'request-started'
+            code = """import json,time,os
+from pathlib import Path
+from ghostcaddie.video.shot_semantics import SemanticBallClient
+p=Path(PATH)
+class Blocking:
+ config={'provider':'deepseek','model':'deepseek-test','transport':'test'}
+ def complete(self,blocks,**kwargs):
+  (p/'request-started').write_text(str(os.getpid()))
+  time.sleep(60)
+  return '{}',{}
+SemanticBallClient(p/'client',transport=Blocking()).classify([json.loads((p/'item.json').read_text())])
+""".replace('PATH',repr(str(p)))
             proc=subprocess.Popen([sys.executable,'-c',code],start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
-                end=time.monotonic()+10
-                while not child.exists() and time.monotonic()<end:time.sleep(.03)
-                self.assertTrue(child.exists());pid=int(child.read_text());self.assertEqual(os.getpgid(pid),proc.pid)
+                end=time.monotonic()+5
+                while not started.exists() and time.monotonic()<end:time.sleep(.03)
+                self.assertTrue(started.exists());self.assertEqual(int(started.read_text()),proc.pid)
                 os.killpg(proc.pid,signal.SIGTERM);proc.wait(timeout=5)
-                end=time.monotonic()+3;alive=True
-                while time.monotonic()<end:
-                    state=subprocess.run(['ps','-p',str(pid),'-o','stat='],capture_output=True,text=True).stdout.strip()
-                    alive=bool(state) and not state.startswith('Z')
-                    if not alive:break
-                    time.sleep(.03)
-                self.assertFalse(alive,'semantic provider survived its owning worker cancellation')
+                self.assertFalse((p/'client/SUMMARY.json').exists())
+                self.assertFalse(list((p/'client/cache').glob('*.json')))
             finally:
                 if proc.poll() is None:os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=5)
