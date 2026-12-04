@@ -88,6 +88,20 @@ def broadcast_out_paths(out_dir) -> Dict[str, Any]:
     }
 
 
+def protected_root_for(path) -> Optional[Path]:
+    """Return the preserved tree that ``path`` resolves into, or None.
+
+    Prefixes are written home-relative, so each is expanded and resolved before the
+    comparison; comparing the raw prefix against a realpath can never match.
+    """
+    real = Path(os.path.realpath(os.path.expanduser(str(path))))
+    for prefix in PROTECTED_OUTPUT_PREFIXES:
+        root = Path(os.path.realpath(os.path.expanduser(prefix)))
+        if real == root or str(real).startswith(str(root) + os.sep):
+            return root
+    return None
+
+
 def guard_output_dir(out_dir, *, repo_root: Optional[str] = None,
                      force: bool = False) -> Path:
     """Refuse an output directory that would damage evidence, or a finished run.
@@ -99,12 +113,12 @@ def guard_output_dir(out_dir, *, repo_root: Optional[str] = None,
     """
     root = Path(out_dir).expanduser()
     real = Path(os.path.realpath(str(root)))
-    for protected in PROTECTED_OUTPUT_PREFIXES:
-        if str(real) == protected or str(real).startswith(protected + os.sep):
-            raise DemoConfigError(
-                f"refusing to write broadcast output into {real}: it is inside the "
-                f"preserved tree {protected}. The baseline clips and the original "
-                f"showcase are evidence and are never written to.")
+    protected = protected_root_for(real)
+    if protected is not None:
+        raise DemoConfigError(
+            f"refusing to write broadcast output into {real}: it is inside the "
+            f"preserved tree {protected}. The baseline clips and the original "
+            f"showcase are evidence and are never written to.")
     repo = Path(os.path.realpath(repo_root)) if repo_root else REPO_ROOT
     repo = Path(repo).resolve()
     if real == repo or str(real).startswith(str(repo) + os.sep):

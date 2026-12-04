@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .broadcast import PROTECTED_OUTPUT_PREFIXES, broadcast_out_paths
+from .broadcast import broadcast_out_paths, protected_root_for
 from .broadcast_config import BROADCAST_CONFIG_SCHEMA
 from .broadcast_ui_page import PAGE
 from .errors import DemoConfigError
@@ -754,10 +754,10 @@ def _start_render(registry: Registry, config_dir: Path, render_config: dict,
     out_root = Path(os.path.realpath(str(render_config["out_root"])))
     render_key = uuid.uuid4().hex
     out_dir = out_root / f"{parsed.shot_id or clip.clip_id}_{mode}_{render_key[:12]}"
-    for protected in PROTECTED_OUTPUT_PREFIXES:
-        if str(out_dir).startswith(protected):
-            raise DemoConfigError(
-                f"refusing to write into the preserved tree {protected}")
+    protected = protected_root_for(out_dir)
+    if protected is not None:
+        raise DemoConfigError(
+            f"refusing to write into the preserved tree {protected}")
 
     # Pin the submitted document for this job; later saves cannot change a running export.
     snapshot_dir = Path(config_dir) / ".render-snapshots" / render_key
